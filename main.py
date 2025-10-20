@@ -17,6 +17,9 @@ If you die or beat the level, press SPACE to restart or go to the next level
 import csv
 import os
 import random
+from start_menu import run_start_menu  # Jump Rush menu import
+from congratulations_menu import run_congratulations  # Congratulations screen import
+from game_save import load_game_data, save_game_data, add_coins, complete_level, get_total_coins, get_selected_avatar  # Save system
 
 # import the pygame module
 import pygame
@@ -24,6 +27,7 @@ import pygame
 # will make it easier to use pygame functions
 from pygame.math import Vector2
 from pygame.draw import rect
+from game_over_menu import run_game_over  # Game Over UI
 
 # initializes the pygame module
 pygame.init()
@@ -65,12 +69,17 @@ PLAYER_SIZE = 20
 PLAYER_HALF = PLAYER_SIZE // 2
 # Debug / tuning flags
 DEBUG_EASY_MODE = False  # toggled by pressing E
-DEBUG_NOCLIP = False     # toggled by pressing G (ignore spike and side deaths)
-DEBUG_INVINCIBLE = False  # toggled by pressing X (test mode: no damage at all)
+DEBUG_NOCLIP = False     # toggled by pressing G (full noclip)
+DEBUG_INVINCIBLE = False  # toggled by V (test mode: no damage at all)
+DEBUG_PASS_SPIKES = False  # toggled by X (ignore spike deaths only)
 GRAVITY_BASE = GRAVITY.y
-JUMP_BASE = 10.5  # was 10, slight increase for clearing 2-tile spike gaps
+JUMP_BASE = 13.5  # was 10, slight increase for clearing 2-tile spike gaps
 EASY_GRAVITY = 0.3
 EASY_JUMP = 12
+# game speed scaling: values < 1.0 slow the game, values > 1.0 speed it up
+GAME_SPEED = 0.7
+# base horizontal speed for the player (will be multiplied by GAME_SPEED)
+PLAYER_SPEED = 6
 
 """
 Main player class
@@ -120,7 +129,12 @@ class Player(pygame.sprite.Sprite):
                 self.particles.remove(particle)
 
     def collide(self, yvel, platforms):
-        global coins, DEBUG_NOCLIP
+        global coins, level_coins, DEBUG_NOCLIP
+
+        # If noclip debugging is enabled, skip all collision handling so the
+        # player can pass through objects for map testing.
+        if DEBUG_NOCLIP:
+            return
 
         for p in platforms:
             if pygame.sprite.collide_rect(self, p):
@@ -137,7 +151,11 @@ class Player(pygame.sprite.Sprite):
                     self.win = True
 
                 if isinstance(p, Spike):
-                    if not (DEBUG_NOCLIP or DEBUG_INVINCIBLE):
+                    # If player is invincible, full noclip, or configured to pass spikes,
+                    # ignore spike deaths. Otherwise check effective spike rect.
+                    if DEBUG_NOCLIP or DEBUG_INVINCIBLE or DEBUG_PASS_SPIKES:
+                        pass
+                    else:
                         # shrink spike effective rect (top part only)
                         spike_effective = p.rect.inflate(-14, -8).copy()
                         spike_effective.bottom = p.rect.bottom - 6
@@ -145,8 +163,15 @@ class Player(pygame.sprite.Sprite):
                             self.died = True
 
                 if isinstance(p, Coin):
-                    # keeps track of all coins throughout the whole game(total of 6 is possible)
-                    coins += 1
+                    # Update persistent coin count
+                    save_data = add_coins(1)
+                    global coins, new_avatar_unlocked
+                    coins = save_data["total_coins"]
+                    level_coins += 1
+                    
+                    # Check if avatar was unlocked
+                    if save_data.get("new_unlock"):
+                        new_avatar_unlocked = save_data["new_unlock"]
 
                     # erases a coin
                     p.rect.x = 0
@@ -202,6 +227,11 @@ class Player(pygame.sprite.Sprite):
 
         # do y-axis collisions
         self.collide(self.vel.y, self.platforms)
+
+        # Kill the player if they fall off the bottom of the visible playfield.
+        if self.rect.top > screen.get_height():
+            if not (DEBUG_NOCLIP or DEBUG_INVINCIBLE):
+                self.died = True
 
         # check if we won or if player won
         eval_outcome(self.win, self.died)
@@ -339,43 +369,81 @@ def blitRotate(surf, image, pos, originpos: tuple, angle: float):
 
 def won_screen():
     """show this screen when beating a level"""
-    global attempts, level, fill
+    global attempts, level, fill, start, done
     attempts = 0
     player_sprite.clear(player.image, screen)
-    screen.fill(pygame.Color("yellow"))
-    txt_win1 = txt_win2 = "Nothing"
-    if level == 1:
-        if coins == 6:
-            txt_win1 = f"Coin{coins}/6! "
-            txt_win2 = "the game, Congratulations"
-    else:
-        txt_win1 = f"level{level}"
-        txt_win2 = f"Coins: {coins}/6. "
-    txt_win = f"{txt_win1} You beat {txt_win2}! Press SPACE to restart, or ESC to exit"
-
-    won_game = font.render(txt_win, True, BLUE)
-
-    screen.blit(won_game, (200, 300))
-    level += 1
-
-    wait_for_key()
-    reset()
+    
+    # Mark level as completed
+    complete_level(level + 1)  # level is 0-indexed, save as 1-indexed
+    
+    # Show congratulations screen
+    choice = run_congratulations(screen, 
+                               level_completed=level + 1,  # level is 0-indexed, display as 1-indexed
+                               coins_collected=level_coins, 
+                               total_coins=coins,
+                               new_avatar_unlocked=new_avatar_unlocked)
+    
+    if choice.get('action') == 'quit':
+        done = True
+        return
+    elif choice.get('action') == 'next_level':
+        # Move to next level
+        level += 1
+        if level >= len(levels):
+            # All levels completed! Could show final congratulations
+            level = 0  # Loop back to first level for now
+        reset()
+    elif choice.get('action') == 'retry':
+        # Retry current level
+        reset()
+    elif choice.get('action') == 'home':
+        # Return to start menu
+        try:
+            _menu = run_start_menu(screen)
+            if _menu.get("quit"):
+                done = True
+                return
+            else:
+                start = True
+                # Keep current level, just reset
+                reset()
+        except Exception as e:
+            print(f"Error returning to menu: {e}")
+            done = True
 
 
 def death_screen():
-    """show this screenon death"""
-    global attempts, fill
+    """Game Over modal with Retry/Home"""
+    global attempts, fill, start, done, screen, level
+    # Reset any fill/overlay used by previous UI if exists
     fill = 0
-    player_sprite.clear(player.image, screen)
-    attempts += 1
-    game_over = font.render("Game Over. [SPACE] to restart", True, WHITE)
+    # Prepare scores if available (safe)
+    total_score = globals().get('score', None)
+    best_score  = globals().get('best', None)
+    # Show modal
 
-    screen.fill(pygame.Color("sienna1"))
-    screen.blits([[game_over, (100, 100)], [tip, (100, 400)]])
-
-    wait_for_key()
-    reset()
-
+    choice = run_game_over(screen, total_score=total_score, best_score=best_score)
+    if choice.get("quit"):
+        done = True
+        return
+    action = choice.get("action")
+    if action == "retry":
+        start = True
+        reset()
+        return
+    if action == "home":
+        # Return to start menu, then reset/start
+        try:
+            _menu = run_start_menu(screen)
+            if _menu.get("quit"):
+                done = True
+                return
+        except Exception:
+            # If start menu fails, fall back to retry
+            pass
+        start = True
+        reset()
+        return
 
 def eval_outcome(won: bool, died: bool):
     """simple function to run the win or die screen after checking won or died"""
@@ -407,6 +475,12 @@ def start_screen():
             level = 0
         if pygame.key.get_pressed()[pygame.K_2]:
             level = 1
+        if pygame.key.get_pressed()[pygame.K_3]:
+            level = min(2, len(levels) - 1)
+        if pygame.key.get_pressed()[pygame.K_4]:
+            level = min(3, len(levels) - 1)
+        if pygame.key.get_pressed()[pygame.K_5]:
+            level = min(4, len(levels) - 1)
 
         welcome = font.render(f"Welcome to Pydash. choose level({level + 1}) by keypad", True, WHITE)
 
@@ -420,7 +494,9 @@ def start_screen():
 
 def reset():
     """resets the sprite groups, music, etc. for death and new level"""
-    global player, elements, player_sprite, level
+    global player, elements, player_sprite, level, level_coins, new_avatar_unlocked
+    level_coins = 0  # reset coins for new level
+    new_avatar_unlocked = None  # reset avatar unlock status
 
     if level == 1:
         pygame.mixer.music.load(os.path.join("music", "castle-town.mp3"))
@@ -456,7 +532,12 @@ def draw_stats(surf, money=0):
     fill += 0.5
     outline_rect = pygame.Rect(0, 0, BAR_LENGTH, BAR_HEIGHT)
     fill_rect = pygame.Rect(0, 0, fill, BAR_HEIGHT)
-    col = progress_colors[int(fill / 100)]
+    # avoid out-of-range by clamping the index
+    max_idx = len(progress_colors) - 1
+    idx = int(fill / 100)
+    if idx < 0: idx = 0
+    if idx > max_idx: idx = max_idx
+    col = progress_colors[idx]
     rect(surf, col, fill_rect, 0, 4)
     rect(surf, WHITE, outline_rect, 3, 4)
     screen.blit(tries, (BAR_LENGTH, 0))
@@ -466,6 +547,20 @@ def wait_for_key():
     """
     global level, start
     waiting = True
+    # --- video/display safety guard ---
+    global screen, done
+    if not pygame.get_init():
+        pygame.init()
+    if not pygame.display.get_init():
+        pygame.display.init()
+        try:
+            screen  # ensure exists
+        except NameError:
+            try:
+                WIDTH, HEIGHT
+            except NameError:
+                WIDTH, HEIGHT = 1280, 720
+            screen = pygame.display.set_mode((WIDTH, HEIGHT))
     while waiting:
         clock.tick(60)
         pygame.display.flip()
@@ -475,13 +570,13 @@ def wait_for_key():
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
-                pygame.quit()
+                done = True; waiting = False
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_SPACE:
                     start = True
                     waiting = False
                 if event.key == pygame.K_ESCAPE:
-                    pygame.quit()
+                    done = True; waiting = False
 
 
 def coin_count(coins):
@@ -538,7 +633,9 @@ fill = 0
 num = 0
 CameraX = 0
 attempts = 0
-coins = 0
+coins = get_total_coins()  # Load total coins from save file
+level_coins = 0  # coins collected in current level
+new_avatar_unlocked = None  # track if avatar was unlocked this level
 angle = 0
 level = 0
 
@@ -548,7 +645,7 @@ orbs = []
 win_cubes = []
 
 # initialize level with
-levels = ["level_1.csv", "level_2.csv"]
+levels = ["level_1.csv", "level_2.csv", "level_3.csv", "level_4.csv", "level_5.csv"]
 level_list = block_map(levels[level])
 level_width = (len(level_list[0]) * TILE_SIZE)
 level_height = len(level_list) * TILE_SIZE
@@ -565,7 +662,66 @@ music = pygame.mixer_music.load(os.path.join("music", "bossfight-Vextron.mp3"))
 pygame.mixer_music.play()
 
 # bg image
-bg = pygame.image.load(os.path.join("images", "bg.png"))
+# Backgrounds: load per-level backgrounds from images/background, fallback to images/bg.png
+def load_backgrounds(folder="images/background", default_path=os.path.join("images", "bg.png")):
+    """Load per-level backgrounds.
+    Supports either image files directly in `folder` (sorted order) or subfolders named "level <n>" with image files inside.
+    Returns (bgs, default_bg) where bgs is a list indexed by level (0-based).
+    """
+    bgs = []
+    try:
+        if os.path.isdir(folder):
+            # Check for subfolders like 'level 1', 'level 2', ...
+            entries = sorted(os.listdir(folder))
+            # If entries are directories, treat each as a level folder
+            level_dirs = [e for e in entries if os.path.isdir(os.path.join(folder, e))]
+            if level_dirs:
+                for d in level_dirs:
+                    dpath = os.path.join(folder, d)
+                    imgs = sorted([f for f in os.listdir(dpath) if os.path.isfile(os.path.join(dpath, f))])
+                    if imgs:
+                        # pick first image that loads successfully
+                        loaded = None
+                        for fn in imgs:
+                            fpath = os.path.join(dpath, fn)
+                            try:
+                                img = pygame.image.load(fpath).convert()
+                                img = pygame.transform.smoothscale(img, screen.get_size())
+                                loaded = img
+                                break
+                            except Exception:
+                                continue
+                        if loaded:
+                            bgs.append(loaded)
+                        else:
+                            # placeholder for missing image
+                            surf = pygame.Surface(screen.get_size())
+                            surf.fill(BLACK)
+                            bgs.append(surf)
+            else:
+                # No subfolders; treat files directly as ordered backgrounds
+                files = sorted([f for f in entries if os.path.isfile(os.path.join(folder, f))])
+                for fn in files:
+                    try:
+                        img = pygame.image.load(os.path.join(folder, fn)).convert()
+                        img = pygame.transform.smoothscale(img, screen.get_size())
+                        bgs.append(img)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    # load default as separate surface for fallback
+    try:
+        default_bg = pygame.image.load(default_path).convert()
+        default_bg = pygame.transform.smoothscale(default_bg, screen.get_size())
+    except Exception:
+        # create a plain surface if default missing
+        default_bg = pygame.Surface(screen.get_size())
+        default_bg.fill(BLACK)
+    return bgs, default_bg
+
+# load backgrounds for levels
+backgrounds, default_bg = load_backgrounds()
 
 # create object of player class
 player = Player(avatar, elements, (150, 150), player_sprite)
@@ -573,16 +729,60 @@ player = Player(avatar, elements, (150, 150), player_sprite)
 # show tip on start and on death
 tip = font.render("tip: tap and hold for the first few seconds of the level", True, BLUE)
 
+# -------------------- Jump Rush Start Menu Integration --------------------
+import sys, pygame
+pygame.display.set_caption("Jump Rush — Menu")
+
+_stages = ["Training", "Forest"]
+
+_menu = run_start_menu(screen, stages=_stages)
+
+if _menu.get("quit"):
+    pass; sys.exit()
+
+# Get selected level from menu (1-indexed, convert to 0-indexed)
+chosen_level = _menu.get("level", 1)
+level = max(0, min(chosen_level - 1, len(levels) - 1))
+
+# Load avatar from avatar_path or selected avatar from save file
+chosen_avatar_path = _menu.get("avatar_path")
+if chosen_avatar_path:
+    try:
+        avatar = pygame.image.load(chosen_avatar_path)
+    except Exception:
+        # fallback to default if load fails
+        avatar = pygame.image.load(os.path.join("images", "avatar.png"))
+else:
+    # Load selected avatar from save file
+    selected_avatar = get_selected_avatar()
+    try:
+        # Try images/avatar/ directory first
+        avatar_path = os.path.join("images", "avatar", selected_avatar)
+        if not os.path.exists(avatar_path):
+            # Fallback to images/ directory
+            avatar_path = os.path.join("images", selected_avatar)
+        avatar = pygame.image.load(avatar_path)
+    except Exception:
+        # Ultimate fallback
+        avatar = pygame.image.load(os.path.join("images", "avatar.png"))
+
+# Example of swapping avatar if you have assets:
+# if chosen_char == "Slime":
+#     avatar = pygame.image.load(os.path.join("images", "slime.png")).convert_alpha()
+
+start = True
+reset()
+# --------------------------------------------------------------------------
 while not done:
     keys = pygame.key.get_pressed()
     # Handle debug toggles (once per keydown, so we rely on event loop below to flip states)
     # Apply easy mode values
     if DEBUG_EASY_MODE:
-        GRAVITY.y = EASY_GRAVITY
-        player.jump_amount = EASY_JUMP
+        GRAVITY.y = EASY_GRAVITY * GAME_SPEED
+        player.jump_amount = EASY_JUMP * GAME_SPEED
     else:
-        GRAVITY.y = GRAVITY_BASE
-        player.jump_amount = JUMP_BASE
+        GRAVITY.y = GRAVITY_BASE * GAME_SPEED
+        player.jump_amount = JUMP_BASE * GAME_SPEED
 
     if not start:
         wait_for_key()
@@ -590,7 +790,8 @@ while not done:
 
         start = True
 
-    player.vel.x = 6
+    # horizontal speed scaled by GAME_SPEED
+    player.vel.x = PLAYER_SPEED * GAME_SPEED
 
     eval_outcome(player.win, player.died)
     if keys[pygame.K_UP] or keys[pygame.K_SPACE]:
@@ -602,10 +803,19 @@ while not done:
     alpha_surf.fill((255, 255, 255, 1), special_flags=pygame.BLEND_RGBA_MULT)
 
     player_sprite.update()
-    CameraX = player.vel.x  # for moving obstacles
+    CameraX = player.vel.x  # for moving obstacles (already scaled by GAME_SPEED)
     move_map()  # apply CameraX to all elements
 
-    screen.blit(bg, (0, 0))  # Clear the screen(with the bg)
+    # Choose per-level background if available, otherwise fallback to default
+    try:
+        # Force level 1 (index 0) to use the default background
+        if level == 0:
+            bg_to_draw = default_bg
+        else:
+            bg_to_draw = backgrounds[level] if 0 <= level < len(backgrounds) else default_bg
+    except Exception:
+        bg_to_draw = default_bg
+    screen.blit(bg_to_draw, (0, 0))  # Clear the screen(with the bg)
 
     player.draw_particle_trail(player.rect.left - 1, player.rect.bottom + 2,
                                WHITE)
@@ -631,8 +841,13 @@ while not done:
             elif event.key == pygame.K_e:
                 DEBUG_EASY_MODE = not DEBUG_EASY_MODE
             elif event.key == pygame.K_g:
+                # Full noclip: bypass collisions entirely
                 DEBUG_NOCLIP = not DEBUG_NOCLIP
             elif event.key == pygame.K_x:
+                # Toggle passing spikes only (still collide with platforms)
+                DEBUG_PASS_SPIKES = not DEBUG_PASS_SPIKES
+            elif event.key == pygame.K_v:
+                # Toggle invincibility
                 DEBUG_INVINCIBLE = not DEBUG_INVINCIBLE
             if event.key == pygame.K_2:
                 """change level by keypad"""

@@ -1,3 +1,13 @@
+<<<<<<< HEAD
+profile
+anonymous
+edit name,info
+random avatar, input name
+noti
+
+
+
+=======
 # Pydash
 ## Pygame geometry dash
  
@@ -53,3 +63,4 @@ Pydash is not affiliated with Geometry Dash by Robtop Games
 MIT license
 
 Copyright ©  2020 y330 Yonah Aviv
+>>>>>>> c7b6dbd (Save: sync workspace before push (auto))
